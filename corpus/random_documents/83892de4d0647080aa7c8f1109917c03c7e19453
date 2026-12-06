@@ -1,0 +1,5 @@
+BEGIN IONS
+CHARGE=0+
+=C
+SMILES=COC(=F3)n(n1)=c(CFC)(CC)(1(3nCCC[H2+]:SC[H+2]NS:)Sc=O)(=O)Nc(c(F)[H+2]NS:SC[H+2]eS
+SMILES=S

@@ -13,6 +13,7 @@ const INTENSITY_FIELD: &str = "fragment intensity";
 pub struct MascotGenericFormatBuilder<P: SpectrumFloat = f64> {
     metadata_builder: MascotGenericFormatMetadataBuilder<P>,
     peaks: Vec<(P, P)>,
+    zero_intensity_peaks: usize,
     peaks_are_strictly_increasing: bool,
     section_open: bool,
 }
@@ -22,6 +23,7 @@ impl<P: SpectrumFloat> Default for MascotGenericFormatBuilder<P> {
         Self {
             metadata_builder: MascotGenericFormatMetadataBuilder::<P>::default(),
             peaks: Vec::new(),
+            zero_intensity_peaks: 0,
             peaks_are_strictly_increasing: true,
             section_open: false,
         }
@@ -48,6 +50,7 @@ impl<P: SpectrumFloat> MascotGenericFormatBuilder<P> {
             precursor_mz,
             self.peaks,
             self.peaks_are_strictly_increasing,
+            self.zero_intensity_peaks,
         )
     }
 }
@@ -76,7 +79,7 @@ impl<P: SpectrumFloat> MascotGenericFormatBuilder<P> {
             fragment_intensity.to_f64().classify(),
             core::num::FpCategory::Zero
         ) {
-            return Ok(());
+            self.zero_intensity_peaks += 1;
         }
 
         MascotGenericFormat::<P>::push_peak_tracking_order(
@@ -175,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn peak_line_parser_rejects_missing_values_and_filters_zero_intensity() -> Result<()> {
+    fn peak_line_parser_rejects_missing_values() {
         let mut builder = MascotGenericFormatBuilder::<f64>::default();
 
         assert!(matches!(
@@ -192,14 +195,6 @@ mod tests {
                 ..
             })
         ));
-        builder.digest_peak_line("100.0 0.0")?;
-        assert!(
-            builder.peaks.is_empty(),
-            "a zero-intensity peak line should be filtered out, found {:?}",
-            builder.peaks
-        );
-
-        Ok(())
     }
 
     #[test]

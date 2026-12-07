@@ -178,6 +178,11 @@ assert!(records.next().is_none());
 # fn main() {}
 ```
 
+GNPS library files write `CHARGE=1` for negative-mode spectra and state the
+polarity in `IONMODE` or in the adduct. Chain
+`.inferring_unsigned_charge_sign()` on an `MGFIter` to read such a charge as
+`-1`. The GNPS helper below does so already.
+
 ## Parsing One Record
 
 Use [`MascotGenericFormat`] when the input must contain exactly one ion block.

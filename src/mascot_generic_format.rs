@@ -492,7 +492,11 @@ impl<P: SpectrumFloat> Default for MGFRecordParser<P> {
 
 impl<P: SpectrumFloat> MGFRecordParser<P> {
     fn reset(&mut self) {
-        self.builder = MascotGenericFormatBuilder::<P>::default();
+        self.builder = self.builder.fresh();
+    }
+
+    const fn infer_unsigned_charge_sign(&mut self) {
+        self.builder.infer_unsigned_charge_sign();
     }
 
     const fn section_open(&self) -> bool {
@@ -505,7 +509,8 @@ impl<P: SpectrumFloat> MGFRecordParser<P> {
         self.builder.digest_line(line)?;
 
         if line == "END IONS" {
-            let builder = core::mem::take(&mut self.builder);
+            let fresh = self.builder.fresh();
+            let builder = core::mem::replace(&mut self.builder, fresh);
             return builder.build().map(Some);
         }
 
@@ -658,6 +663,17 @@ where
     #[must_use]
     pub const fn skipping_invalid_records(mut self) -> Self {
         self.mode = MGFIterMode::SkipInvalidRecords;
+        self
+    }
+
+    /// Reads a `CHARGE` written without a sign, as GNPS exports do, as a
+    /// magnitude signed by the `IONMODE` or the `ADDUCT` of the same record.
+    ///
+    /// A signed charge such as `1+` keeps its sign, and an unsigned charge
+    /// stays positive when the record states no polarity.
+    #[must_use]
+    pub const fn inferring_unsigned_charge_sign(mut self) -> Self {
+        self.parser.infer_unsigned_charge_sign();
         self
     }
 

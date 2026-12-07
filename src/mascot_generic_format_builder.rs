@@ -32,6 +32,18 @@ impl<P: SpectrumFloat> MascotGenericFormatBuilder<P> {
     pub(super) const fn section_open(&self) -> bool {
         self.section_open
     }
+
+    pub(super) const fn infer_unsigned_charge_sign(&mut self) {
+        self.metadata_builder.infer_unsigned_charge_sign();
+    }
+
+    /// Returns an empty builder that keeps the parsing settings of this one.
+    pub(super) fn fresh(&self) -> Self {
+        Self {
+            metadata_builder: self.metadata_builder.fresh(),
+            ..Self::default()
+        }
+    }
 }
 
 impl<P: SpectrumFloat> MascotGenericFormatBuilder<P> {

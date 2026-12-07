@@ -61,6 +61,8 @@ pub struct MascotGenericFormatMetadataBuilder<P: SpectrumFloat = f64> {
     ion_mode: Option<IonMode>,
     source_instrument: Option<Instrument>,
     arbitrary_metadata: Vec<(String, String)>,
+    infer_unsigned_charge_sign: bool,
+    charge_sign_pending: bool,
 }
 
 impl<P: SpectrumFloat> Default for MascotGenericFormatMetadataBuilder<P> {
@@ -86,6 +88,8 @@ impl<P: SpectrumFloat> Default for MascotGenericFormatMetadataBuilder<P> {
             ion_mode: None,
             source_instrument: None,
             arbitrary_metadata: Vec::new(),
+            infer_unsigned_charge_sign: false,
+            charge_sign_pending: false,
         }
     }
 }
@@ -97,6 +101,18 @@ impl<P: SpectrumFloat> MascotGenericFormatMetadataBuilder<P> {
             || self.merged_scans_removed_due_to_low_quality.is_some()
             || self.merged_scans_removed_due_to_low_cosine.is_some()
             || self.merged_total_scan_count.is_some()
+    }
+
+    pub(super) const fn infer_unsigned_charge_sign(&mut self) {
+        self.infer_unsigned_charge_sign = true;
+    }
+
+    /// Returns an empty builder that keeps the parsing settings of this one.
+    pub(super) fn fresh(&self) -> Self {
+        Self {
+            infer_unsigned_charge_sign: self.infer_unsigned_charge_sign,
+            ..Self::default()
+        }
     }
 }
 
@@ -226,6 +242,8 @@ impl<P: SpectrumFloat> MascotGenericFormatMetadataBuilder<P> {
             ion_mode: metadata.ion_mode(),
             source_instrument: metadata.source_instrument(),
             arbitrary_metadata: metadata.arbitrary_metadata().to_vec(),
+            infer_unsigned_charge_sign: false,
+            charge_sign_pending: false,
         }
     }
 
@@ -465,10 +483,29 @@ impl<P: SpectrumFloat> MascotGenericFormatMetadataBuilder<P> {
     }
 
     fn digest_charge_line(&mut self, stripped: &str, line: &str) -> Result<()> {
-        let Some(charge) = Self::parse_charge_value(stripped, line)? else {
+        let Some(mut charge) = Self::parse_charge_value(stripped, line)? else {
             return Ok(());
         };
+        if self.infer_unsigned_charge_sign && !stripped.contains(['+', '-']) {
+            match self.ion_mode {
+                Some(IonMode::Negative) => charge = -charge,
+                Some(IonMode::Positive) => {}
+                None => self.charge_sign_pending |= self.charge.is_none(),
+            }
+        } else {
+            self.charge_sign_pending = false;
+        }
         self.set_charge(charge, line)
+    }
+
+    /// Gives a charge that was read without a sign the polarity of `ion_mode`.
+    fn sign_pending_charge(&mut self, ion_mode: IonMode) {
+        if self.charge_sign_pending {
+            self.charge_sign_pending = false;
+            if ion_mode == IonMode::Negative {
+                self.charge = self.charge.map(|charge| -charge);
+            }
+        }
     }
 
     const fn ion_mode_from_charge(charge: i8) -> IonMode {
@@ -536,7 +573,11 @@ impl<P: SpectrumFloat> MascotGenericFormatMetadataBuilder<P> {
         if let Some((charge, ion_mode)) = Self::charge_and_ion_mode_from_adduct(adduct) {
             let adduct = adduct.trim();
             if let Some(observed_charge) = self.charge {
-                if observed_charge != charge {
+                if self.charge_sign_pending
+                    && observed_charge.unsigned_abs() == charge.unsigned_abs()
+                {
+                    self.sign_pending_charge(ion_mode);
+                } else if observed_charge != charge {
                     return Err(MascotError::AdductChargeMismatch {
                         adduct: adduct.to_string(),
                         adduct_charge: charge,
@@ -663,6 +704,7 @@ impl<P: SpectrumFloat> MascotGenericFormatMetadataBuilder<P> {
     }
 
     fn set_ion_mode(&mut self, ion_mode: IonMode, line: &str) -> Result<()> {
+        self.sign_pending_charge(ion_mode);
         if let Some(charge) = self.charge {
             if Self::ion_mode_from_charge(charge) != ion_mode {
                 return Err(MascotError::ChargeIonModeMismatch {
@@ -1786,6 +1828,8 @@ mod tests {
             ion_mode: None,
             source_instrument: None,
             arbitrary_metadata: Vec::new(),
+            infer_unsigned_charge_sign: false,
+            charge_sign_pending: false,
         };
 
         assert!(matches!(

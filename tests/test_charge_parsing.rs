@@ -259,3 +259,183 @@ fn test_charge_ion_mode_conflict_is_an_error() {
         )
     ));
 }
+
+fn single_record_inferring_unsigned_charge_sign(lines: &[&str]) -> Result<MascotGenericFormat> {
+    let document = format!(
+        "BEGIN IONS\nPEPMASS=381.0795\nMSLEVEL=2\n{}\n60.5425 2.4E5\nEND IONS\n",
+        lines.join("\n")
+    );
+    let record = MGFIter::<f64, _>::from_document(&document)
+        .inferring_unsigned_charge_sign()
+        .next()
+        .ok_or(MascotError::MissingField {
+            builder: "test",
+            field: "record",
+        })?;
+    record
+}
+
+#[test]
+fn test_unsigned_charge_takes_sign_from_ion_mode_when_inferring() -> Result<()> {
+    for (lines, expected_charge, expected_ion_mode) in [
+        (["CHARGE=1", "IONMODE=Negative"], -1, IonMode::Negative),
+        (["IONMODE=Negative", "CHARGE=1"], -1, IonMode::Negative),
+        (["CHARGE=2", "IONMODE=negative"], -2, IonMode::Negative),
+        (["CHARGE=1-", "IONMODE=Negative"], -1, IonMode::Negative),
+        (["CHARGE=1", "IONMODE=Positive"], 1, IonMode::Positive),
+        (["IONMODE=Positive", "CHARGE=1"], 1, IonMode::Positive),
+    ] {
+        let record = single_record_inferring_unsigned_charge_sign(&lines)?;
+
+        assert_eq!(record.charge(), Some(expected_charge), "{lines:?}");
+        assert_eq!(record.ion_mode(), Some(expected_ion_mode), "{lines:?}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_unsigned_charge_without_polarity_stays_positive_when_inferring() -> Result<()> {
+    let record = single_record_inferring_unsigned_charge_sign(&["CHARGE=1", "IONMODE=N/A"])?;
+
+    assert_eq!(record.charge(), Some(1));
+    assert_eq!(record.ion_mode(), None);
+
+    Ok(())
+}
+
+#[test]
+fn test_signed_positive_charge_still_conflicts_with_negative_ion_mode_when_inferring() {
+    for lines in [
+        ["CHARGE=1+", "IONMODE=Negative"],
+        ["CHARGE=+1", "IONMODE=Negative"],
+        ["IONMODE=Negative", "CHARGE=1+"],
+        ["IONMODE=Negative", "CHARGE=+1"],
+    ] {
+        assert!(
+            matches!(
+                single_record_inferring_unsigned_charge_sign(&lines),
+                Err(MascotError::InputLine {
+                    line_number: 5,
+                    source,
+                    ..
+                }) if matches!(
+                    source.as_ref(),
+                    MascotError::ChargeIonModeMismatch {
+                        charge: 1,
+                        ion_mode: "Negative",
+                    }
+                )
+            ),
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
+fn test_unsigned_charge_takes_sign_from_adduct_when_inferring() -> Result<()> {
+    for (lines, expected_charge, expected_ion_mode) in [
+        (
+            ["CHARGE=1", "IONMODE=N/A", "ADDUCT=[M+CH3COOH-H]-"],
+            -1,
+            IonMode::Negative,
+        ),
+        (
+            ["CHARGE=2", "IONMODE=N/A", "ADDUCT=[M-2H]2-"],
+            -2,
+            IonMode::Negative,
+        ),
+        (
+            ["ADDUCT=[M-H]-", "IONMODE=N/A", "CHARGE=1"],
+            -1,
+            IonMode::Negative,
+        ),
+        (
+            ["CHARGE=1", "IONMODE=Negative", "ADDUCT=[M-H]-"],
+            -1,
+            IonMode::Negative,
+        ),
+        (
+            ["CHARGE=1", "IONMODE=N/A", "ADDUCT=[M+H]+"],
+            1,
+            IonMode::Positive,
+        ),
+    ] {
+        let record = single_record_inferring_unsigned_charge_sign(&lines)?;
+
+        assert_eq!(record.charge(), Some(expected_charge), "{lines:?}");
+        assert_eq!(record.ion_mode(), Some(expected_ion_mode), "{lines:?}");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn test_unsigned_charge_magnitude_must_match_adduct_when_inferring() {
+    assert!(matches!(
+        single_record_inferring_unsigned_charge_sign(&["CHARGE=1", "ADDUCT=[M-2H]2-"]),
+        Err(MascotError::InputLine {
+            line_number: 5,
+            source,
+            ..
+        }) if matches!(
+            source.as_ref(),
+            MascotError::AdductChargeMismatch {
+                adduct_charge: -2,
+                charge: 1,
+                ..
+            }
+        )
+    ));
+}
+
+#[test]
+fn test_opposite_ion_mode_and_adduct_polarities_still_conflict_when_inferring() {
+    for lines in [
+        ["CHARGE=1", "IONMODE=Negative", "ADDUCT=[M+H]+"],
+        ["CHARGE=1", "IONMODE=Positive", "ADDUCT=[M-H]-"],
+    ] {
+        assert!(
+            matches!(
+                single_record_inferring_unsigned_charge_sign(&lines),
+                Err(MascotError::InputLine { line_number: 6, .. })
+            ),
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
+fn test_signed_charge_keeps_its_sign_beside_a_repeated_unsigned_charge_when_inferring() {
+    for lines in [
+        ["CHARGE=1+", "CHARGE=1", "IONMODE=Negative"],
+        ["CHARGE=1", "CHARGE=1+", "IONMODE=Negative"],
+    ] {
+        assert!(
+            matches!(
+                single_record_inferring_unsigned_charge_sign(&lines),
+                Err(MascotError::InputLine { line_number: 6, .. })
+            ),
+            "{lines:?}"
+        );
+    }
+}
+
+#[test]
+fn test_inferring_unsigned_charge_sign_applies_to_each_record_separately() -> Result<()> {
+    let document = concat!(
+        "BEGIN IONS\nPEPMASS=381.0795\nCHARGE=1\nIONMODE=Negative\n60.5425 2.4E5\nEND IONS\n",
+        "BEGIN IONS\nPEPMASS=381.0795\nCHARGE=1\n60.5425 2.4E5\nEND IONS\n",
+        "BEGIN IONS\nPEPMASS=381.0795\nIONMODE=Negative\n60.5425 2.4E5\nEND IONS\n",
+        "BEGIN IONS\nPEPMASS=381.0795\nCHARGE=1\nIONMODE=Negative\n60.5425 2.4E5\nEND IONS\n",
+    );
+
+    let charges = MGFIter::<f64, _>::from_document(document)
+        .inferring_unsigned_charge_sign()
+        .map(|record| record.map(|record| record.charge()))
+        .collect::<Result<Vec<_>>>()?;
+
+    assert_eq!(charges, [Some(-1), Some(1), None, Some(-1)]);
+
+    Ok(())
+}

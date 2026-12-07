@@ -1966,6 +1966,65 @@ END IONS
 }
 
 #[test]
+fn test_gnps_builder_reads_unsigned_charges_of_negative_records() -> Result<()> {
+    let target_directory = std::env::temp_dir().join(format!(
+        "mascot-rs-gnps-negative-mode-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&target_directory);
+    std::fs::create_dir_all(&target_directory).map_err(|source| MascotError::Io {
+        path: target_directory.display().to_string(),
+        source,
+    })?;
+    let builder = MGFVec::<f32>::gnps()
+        .url("https://example.invalid/ALL_GNPS.mgf")
+        .target_directory(&target_directory)
+        .file_name("cached.mgf")
+        .force_download(false);
+    let path = builder.path();
+    let document = r"BEGIN IONS
+PEPMASS=0.0
+CHARGE=1
+MSLEVEL=2
+IONMODE=Negative
+100.0 2.0
+END IONS
+BEGIN IONS
+PEPMASS=223.0513
+CHARGE=1
+MSLEVEL=2
+IONMODE=Negative
+ADDUCT=[M-H]-
+179.0615 2.0
+END IONS
+BEGIN IONS
+PEPMASS=315.1238
+CHARGE=1
+MSLEVEL=2
+IONMODE=N/A
+ADDUCT=[M+CH3COOH-H]-
+255.1027 2.0
+END IONS
+";
+    std::fs::write(&path, document).map_err(|source| MascotError::Io {
+        path: path.display().to_string(),
+        source,
+    })?;
+
+    let mut iter = block_on_dataset(<GNPSBuilder<f32> as Dataset>::mgf_iter(builder))?;
+    let polarities = iter
+        .by_ref()
+        .map(|record| record.map(|record| (record.charge(), record.ion_mode())))
+        .collect::<Result<Vec<_>>>()?;
+    let _ = std::fs::remove_dir_all(&target_directory);
+
+    assert_eq!(polarities, [(Some(-1), Some(IonMode::Negative)); 2]);
+    assert_eq!(iter.skipped_records(), 1);
+
+    Ok(())
+}
+
+#[test]
 fn test_gnps_builder_downloads_existing_file_without_loading() -> Result<()> {
     let target_directory = std::env::temp_dir().join(format!(
         "mascot-rs-gnps-download-test-{}",

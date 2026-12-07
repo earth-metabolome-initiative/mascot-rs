@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use alloc::string::String;
+use alloc::vec::Vec;
 
 use mass_spectrometry::prelude::{GenericSpectrumMutationError, SplashError};
 use thiserror::Error;
@@ -44,6 +45,17 @@ pub enum MascotError {
         /// Original input line.
         line: String,
         /// Underlying parse or validation error.
+        #[source]
+        source: Box<Self>,
+    },
+    /// An ion block was rejected by an iterator that reports invalid records.
+    #[error("invalid MGF record starting at line {begin_line_number}: {source}")]
+    InvalidRecord {
+        /// One-based number of the `BEGIN IONS` line that opened the block.
+        begin_line_number: usize,
+        /// Every `KEY=VALUE` line of the block as written, in input order.
+        headers: Vec<(String, String)>,
+        /// First error found in the block, the one strict iteration returns.
         #[source]
         source: Box<Self>,
     },

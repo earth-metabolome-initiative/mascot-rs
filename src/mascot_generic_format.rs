@@ -1,6 +1,8 @@
-#[cfg(feature = "std")]
-use alloc::string::String;
-use alloc::{boxed::Box, string::ToString, vec::Vec};
+use alloc::{
+    boxed::Box,
+    string::{String, ToString},
+    vec::Vec,
+};
 use core::{marker::PhantomData, ops::Index, str::FromStr};
 #[cfg(feature = "std")]
 use std::{
@@ -530,6 +532,90 @@ pub trait MGFLineSource {
 enum MGFIterMode {
     Strict,
     SkipInvalidRecords,
+    ReportInvalidRecords,
+}
+
+/// The ion block [`MGFIter`] is reading, tracked so that a block rejected in
+/// a lenient mode is skipped or reported as a whole.
+struct MGFBlockTracker {
+    mode: MGFIterMode,
+    /// One-based number of the `BEGIN IONS` line of the current block.
+    begin_line_number: usize,
+    /// Whether the current block was rejected, so that its remaining lines
+    /// are ignored.
+    rejected: bool,
+    skipped_records: usize,
+    /// Error to report for the current block, kept only when reporting.
+    cause: Option<MascotError>,
+    /// `KEY=VALUE` lines of the current block, each ended by a line feed,
+    /// kept only when reporting.
+    headers: String,
+}
+
+impl MGFBlockTracker {
+    const fn new() -> Self {
+        Self {
+            mode: MGFIterMode::Strict,
+            begin_line_number: 0,
+            rejected: false,
+            skipped_records: 0,
+            cause: None,
+            headers: String::new(),
+        }
+    }
+
+    /// Starts tracking the block opened on line `line_number`.
+    fn open(&mut self, line_number: usize) {
+        self.begin_line_number = line_number;
+        self.headers.clear();
+    }
+
+    /// Records `line` when it is a `KEY=VALUE` line and the mode reports
+    /// invalid records.
+    fn log_header(&mut self, line: &str) {
+        if self.mode == MGFIterMode::ReportInvalidRecords && line.contains('=') {
+            self.headers.push_str(line);
+            self.headers.push('\n');
+        }
+    }
+
+    /// Rejects the current block. `cause` builds the error strict iteration
+    /// returns for it.
+    fn reject(&mut self, cause: impl FnOnce() -> MascotError) {
+        self.rejected = true;
+        if self.mode == MGFIterMode::ReportInvalidRecords {
+            self.cause = Some(cause());
+        }
+    }
+
+    /// Ends the rejected block, returning its report when the mode reports
+    /// invalid records and counting the block as skipped otherwise.
+    fn close_rejected(&mut self) -> Option<MascotError> {
+        self.rejected = false;
+        let Some(source) = self.cause.take() else {
+            self.skipped_records += 1;
+            return None;
+        };
+        Some(MascotError::InvalidRecord {
+            begin_line_number: self.begin_line_number,
+            headers: self
+                .headers
+                .lines()
+                .filter_map(|header| header.split_once('='))
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+            source: Box::new(source),
+        })
+    }
+}
+
+/// Wraps `source` with the input line that caused it.
+fn input_line_error(line_number: usize, line: &str, source: MascotError) -> MascotError {
+    MascotError::InputLine {
+        line_number,
+        line: line.to_string(),
+        source: Box::new(source),
+    }
 }
 
 /// Borrowed string line source for [`MGFIter`].
@@ -613,16 +699,34 @@ where
 /// Streaming iterator over MGF ion blocks.
 ///
 /// Each successful item is one fully parsed [`MascotGenericFormat`]. The
-/// iterator reads input incrementally and stops after the first I/O, parse, or
-/// build error because the parser state is no longer reliable after that point.
+/// iterator reads input incrementally. An I/O error is yielded and ends
+/// iteration in every mode. The mode decides what happens to an ion block that
+/// cannot be parsed.
+///
+/// - Strict mode, the default, yields the error and ends iteration because the
+///   parser state is no longer reliable after that point.
+/// - [`Self::skipping_invalid_records`] drops the block and counts it.
+/// - [`Self::reporting_invalid_records`] yields the block as
+///   [`MascotError::InvalidRecord`] and continues.
+///
+/// Skipping and reporting split the input into blocks in the same way. A block
+/// is rejected at its first error, and its remaining lines are ignored up to
+/// the line that ends it. Blank lines are ignored everywhere.
+///
+/// | Input | Outside a block | In a block | In a rejected block |
+/// |---|---|---|---|
+/// | `BEGIN IONS` | opens a block | rejects and ends the block, opens the next | ends the block, opens the next |
+/// | `END IONS` | ignored | yields the record, or rejects and ends the block | ends the block |
+/// | any other line | ignored | parsed, or rejects the block | ignored |
+/// | end of input | ends iteration | rejects and ends the block, ends iteration | ends the block, ends iteration |
+///
+/// Strict mode has no rejected block. Every cell that reads "ignored" or
+/// "rejects" is there an error that ends iteration.
 pub struct MGFIter<P: SpectrumFloat = f64, S = MGFStrLines<'static>> {
     source: S,
     parser: MGFRecordParser<P>,
     line_number: usize,
-    open_section_line_number: Option<usize>,
-    skipped_records: usize,
-    mode: MGFIterMode,
-    discarding_invalid_record: bool,
+    block: MGFBlockTracker,
     finished: bool,
 }
 
@@ -642,10 +746,7 @@ where
             source,
             parser: MGFRecordParser::<P>::default(),
             line_number: 0,
-            open_section_line_number: None,
-            skipped_records: 0,
-            mode: MGFIterMode::Strict,
-            discarding_invalid_record: false,
+            block: MGFBlockTracker::new(),
             finished: false,
         }
     }
@@ -657,14 +758,67 @@ where
     /// skipped.
     #[must_use]
     pub const fn skipping_invalid_records(mut self) -> Self {
-        self.mode = MGFIterMode::SkipInvalidRecords;
+        self.block.mode = MGFIterMode::SkipInvalidRecords;
+        self
+    }
+
+    /// Reports invalid records instead of stopping at the first parse error.
+    ///
+    /// An ion block that cannot be parsed is yielded as
+    /// [`MascotError::InvalidRecord`] once the block ends, and iteration
+    /// continues with the next block. The error carries every `KEY=VALUE`
+    /// line of the block, including those after the offending line, so that
+    /// the caller can identify the record. Lines outside any ion block are
+    /// ignored. I/O errors are still returned and end iteration.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use mascot_rs::prelude::*;
+    ///
+    /// let document = "BEGIN IONS\n\
+    ///                 PEPMASS=100\n\
+    ///                 CHARGE=oops\n\
+    ///                 SPECTRUMID=first\n\
+    ///                 100 1\n\
+    ///                 END IONS\n\
+    ///                 BEGIN IONS\n\
+    ///                 PEPMASS=100\n\
+    ///                 SPECTRUMID=second\n\
+    ///                 100 1\n\
+    ///                 END IONS\n";
+    ///
+    /// let mut parsed = Vec::new();
+    /// let mut rejected = Vec::new();
+    /// for record in MGFIter::<f64, _>::from_document(document).reporting_invalid_records() {
+    ///     match record {
+    ///         Ok(record) => parsed.push(record),
+    ///         Err(MascotError::InvalidRecord { headers, .. }) => rejected.push(headers),
+    ///         Err(error) => return Err(error),
+    ///     }
+    /// }
+    ///
+    /// assert_eq!(parsed.len(), 1);
+    /// assert_eq!(
+    ///     parsed[0].metadata().arbitrary_metadata_value("SPECTRUMID"),
+    ///     Some("second")
+    /// );
+    /// assert_eq!(rejected.len(), 1);
+    /// assert!(rejected[0].contains(&("SPECTRUMID".to_string(), "first".to_string())));
+    /// # Ok::<(), MascotError>(())
+    /// ```
+    #[must_use]
+    pub const fn reporting_invalid_records(mut self) -> Self {
+        self.block.mode = MGFIterMode::ReportInvalidRecords;
         self
     }
 
     /// Returns the number of malformed records skipped by this iterator.
+    ///
+    /// Records yielded as [`MascotError::InvalidRecord`] are not counted.
     #[must_use]
     pub const fn skipped_records(&self) -> usize {
-        self.skipped_records
+        self.block.skipped_records
     }
 }
 
@@ -738,23 +892,19 @@ where
                     return Some(Err(source));
                 }
                 None => {
-                    if self.parser.section_open() {
-                        if self.mode == MGFIterMode::SkipInvalidRecords {
-                            self.skipped_records += 1;
-                            self.parser.reset();
-                            self.open_section_line_number = None;
-                            self.finished = true;
-                            return None;
-                        }
-
-                        self.finished = true;
-                        return Some(Err(MascotError::UnclosedIonSection {
-                            begin_line_number: self
-                                .open_section_line_number
-                                .unwrap_or(self.line_number),
-                        }));
-                    }
                     self.finished = true;
+                    if self.parser.section_open() {
+                        let unclosed = MascotError::UnclosedIonSection {
+                            begin_line_number: self.block.begin_line_number,
+                        };
+                        if self.block.mode == MGFIterMode::Strict {
+                            return Some(Err(unclosed));
+                        }
+                        self.block.reject(|| unclosed);
+                    }
+                    if self.block.rejected {
+                        return self.block.close_rejected().map(Err);
+                    }
                     return None;
                 }
             };
@@ -766,55 +916,67 @@ where
                 continue;
             }
 
-            if self.mode == MGFIterMode::SkipInvalidRecords {
-                if self.discarding_invalid_record {
-                    if matches!(line, "BEGIN IONS" | "END IONS") {
-                        self.discarding_invalid_record = false;
-                    } else {
+            let begins_block = line == "BEGIN IONS";
+            let ends_block = line == "END IONS";
+            let mut report = None;
+
+            if self.block.mode != MGFIterMode::Strict {
+                if begins_block && self.parser.section_open() {
+                    self.parser.reset();
+                    self.block.reject(|| {
+                        input_line_error(
+                            self.line_number,
+                            original_line,
+                            MascotError::NestedIonSection {
+                                line: line.to_string(),
+                            },
+                        )
+                    });
+                }
+
+                if self.block.rejected {
+                    if !begins_block && !ends_block {
+                        self.block.log_header(line);
                         continue;
                     }
+                    report = self.block.close_rejected();
                 }
 
-                if line != "BEGIN IONS" && !self.parser.section_open() {
-                    continue;
-                }
-
-                if line == "BEGIN IONS" && self.parser.section_open() {
-                    self.skipped_records += 1;
-                    self.parser.reset();
-                    self.open_section_line_number = None;
+                if !begins_block && !self.parser.section_open() {
+                    match report {
+                        Some(report) => return Some(Err(report)),
+                        None => continue,
+                    }
                 }
             }
 
-            let section_was_open = self.parser.section_open();
             match self.parser.digest_line(line) {
-                Ok(Some(record)) => {
-                    self.open_section_line_number = None;
-                    return Some(Ok(record));
-                }
+                Ok(Some(record)) => return Some(Ok(record)),
                 Ok(None) => {
-                    if line == "BEGIN IONS" && !section_was_open {
-                        self.open_section_line_number = Some(self.line_number);
+                    if begins_block {
+                        self.block.open(self.line_number);
+                    } else {
+                        self.block.log_header(line);
                     }
                 }
                 Err(source) => {
-                    if self.mode == MGFIterMode::SkipInvalidRecords {
-                        self.skipped_records += 1;
-                        self.parser.reset();
-                        self.open_section_line_number = None;
-                        self.discarding_invalid_record = true;
-                        if line == "END IONS" {
-                            self.discarding_invalid_record = false;
-                        }
-                        continue;
+                    let cause = || input_line_error(self.line_number, original_line, source);
+                    if self.block.mode == MGFIterMode::Strict {
+                        self.finished = true;
+                        return Some(Err(cause()));
                     }
-                    self.finished = true;
-                    return Some(Err(MascotError::InputLine {
-                        line_number: self.line_number,
-                        line: original_line.to_string(),
-                        source: Box::new(source),
-                    }));
+                    self.parser.reset();
+                    self.block.reject(cause);
+                    if ends_block {
+                        report = self.block.close_rejected();
+                    } else {
+                        self.block.log_header(line);
+                    }
                 }
+            }
+
+            if let Some(report) = report {
+                return Some(Err(report));
             }
         }
     }

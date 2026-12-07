@@ -1449,6 +1449,28 @@ mod tests {
     }
 
     #[test]
+    fn written_peaks_expose_zero_intensity_and_duplicate_entries() {
+        let peaks = [(100.0_f64, 3.0), (100.0, 2.0), (200.0, 0.0)];
+        let written = WrittenPeaks {
+            precursor_mz: 250.0,
+            peaks: &peaks,
+        };
+
+        assert_eq!(written.len(), 3);
+        assert_eq!(written.mz().collect::<Vec<_>>(), vec![100.0, 100.0, 200.0]);
+        assert_eq!(written.mz_from(2).collect::<Vec<_>>(), vec![200.0]);
+        assert_eq!(
+            written.intensities().collect::<Vec<_>>(),
+            vec![3.0, 2.0, 0.0]
+        );
+        assert_eq!(written.peaks().collect::<Vec<_>>(), peaks.to_vec());
+        assert_eq!([written.peak_nth(1)], [(100.0, 2.0)]);
+        assert_eq!(written.mz_nth(2).to_bits(), 200.0_f64.to_bits());
+        assert_eq!(written.intensity_nth(2).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(written.precursor_mz().to_bits(), 250.0_f64.to_bits());
+    }
+
+    #[test]
     fn with_capacity_allocates_empty_record() -> Result<()> {
         let record = MascotGenericFormat::<f64>::with_capacity(250.0, 4)?;
 

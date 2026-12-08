@@ -58,16 +58,22 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-tarpaulin
-        uses: taiki-e/install-action@cargo-tarpaulin
+        # A fixed toolchain keeps the line counts comparable between runs.
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.100.1
+      - name: Install cargo-llvm-cov
+        # This revision also fixes the cargo-llvm-cov version it installs.
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-llvm-cov
       - name: Generate coverage
-        run: cargo tarpaulin -p mascot-rs --engine llvm --out Xml --output-dir coverage
+        run: cargo llvm-cov -p mascot-rs --lcov --output-path lcov.info
       - name: Upload coverage to Codecov
         uses: codecov/codecov-action@v7
         with:
           use_oidc: true
-          files: coverage/cobertura.xml
+          files: lcov.info
           fail_ci_if_error: true
           # The action verifies the downloaded CLI against a GPG key it fetches
           # from keybase.io, which is flaky and intermittently aborts the upload

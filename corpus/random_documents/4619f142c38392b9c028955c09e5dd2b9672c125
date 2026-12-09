@@ -1,0 +1,8 @@
+BEGIN IONS
+FORMULA=C40H8F3N5OY3S
+SMILES=C.C(=N3)n(n1)c(C(:F)=C/3)nc1S(=O)(=O)Nc(c(F)2)c(F)ccc2
+C=IF3NY3S
+SMILES=C.C(=N3)n(n1)c(C(:F)=C/3)nc1S(=O)(=O)Nc(c(F)2)c(F)ccc2
+C=IF3N5OS
+SMILES=C.C(=N3)n(n1)c(C(:F)=C/3)nc1S(c(F)2)c(F)ccc2
+C=IHI3N%c1-203-12-N7 35

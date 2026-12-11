@@ -91,7 +91,8 @@ impl<P: SpectrumFloat> GNPSBuilder<P> {
     /// Downloads the GNPS library if needed and loads the valid MGF records.
     ///
     /// GNPS library exports can contain empty or malformed ion blocks. Those
-    /// records are skipped and counted in the returned [`GNPSLoad`].
+    /// records are skipped and counted in the returned [`GNPSLoad`]. Unsigned
+    /// charges are signed as in [`MGFIter::inferring_unsigned_charge_sign`].
     ///
     /// # Errors
     /// Returns an error if the download fails, if the target file cannot be
@@ -119,7 +120,8 @@ impl<P: SpectrumFloat> GNPSBuilder<P> {
     /// GNPS library exports can contain empty or malformed ion blocks. The
     /// returned iterator skips malformed records and reports the skipped count
     /// through [`MGFIter::skipped_records`](crate::mascot_generic_format::MGFIter::skipped_records)
-    /// after it has been exhausted.
+    /// after it has been exhausted. Unsigned charges are signed as in
+    /// [`MGFIter::inferring_unsigned_charge_sign`].
     ///
     /// # Errors
     /// Returns an error if the download fails, if the target file cannot be
@@ -130,7 +132,9 @@ impl<P: SpectrumFloat> GNPSBuilder<P> {
     }
 
     fn iter_path(path: &Path) -> Result<MGFPathIter<P>> {
-        MGFVec::<P>::iter_from_path(path).map(MGFIter::skipping_invalid_records)
+        MGFVec::<P>::iter_from_path(path)
+            .map(MGFIter::skipping_invalid_records)
+            .map(MGFIter::inferring_unsigned_charge_sign)
     }
 }
 

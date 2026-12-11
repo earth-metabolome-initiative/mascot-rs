@@ -23,10 +23,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: LucaCappelletti94/cargo-refquiem@827ed01a754ff72a074feef68b956bcbaeabac32 # v0.3.7
+      - uses: LucaCappelletti94/cargo-refquiem@4c4cb6e435a08431b024f96d8ed724a33409399c # v0.4.2
         id: refquiem
         with:
-          version: 0.3.7
+          version: 0.4.2
           pr-number: ${{ github.event.pull_request.number }}
           mode: prepare
           payload: ${{ runner.temp }}/refquiem-payload

@@ -212,6 +212,7 @@ pub struct MascotGenericFormatMetadata {
     smiles: Option<SmilesMetadata>,
     formula: Option<FormulaMetadata>,
     splash: Option<Box<str>>,
+    source_splash: Option<Box<str>>,
     ion_mode: Option<IonMode>,
     source_instrument: Option<Instrument>,
     arbitrary_metadata: Vec<(String, String)>,
@@ -500,6 +501,7 @@ impl MascotGenericFormatMetadata {
             smiles: smiles.map(SmilesMetadata),
             formula: None,
             splash: None,
+            source_splash: None,
             ion_mode,
             source_instrument: None,
             arbitrary_metadata: Vec::new(),
@@ -516,6 +518,19 @@ impl MascotGenericFormatMetadata {
     pub(crate) fn with_splash(mut self, splash: Option<String>) -> Self {
         self.splash = splash.map(String::into_boxed_str);
         self
+    }
+
+    /// Replaces the `SPLASH` with the one recomputed from the stored peaks,
+    /// keeping the first value it replaces for [`Self::source_splash`].
+    pub(crate) fn recompute_splash(&mut self, splash: String) {
+        if self.splash.as_deref() == Some(splash.as_str()) {
+            return;
+        }
+
+        let replaced = self.splash.replace(splash.into_boxed_str());
+        if self.source_splash.is_none() {
+            self.source_splash = replaced;
+        }
     }
 
     #[must_use]
@@ -672,7 +687,9 @@ impl MascotGenericFormatMetadata {
         let value = value.into();
         let mut builder = MascotGenericFormatMetadataBuilder::<f64>::from_metadata(self);
         let stored_as_arbitrary = builder.digest_metadata_pair(&key, &value)?;
-        *self = builder.build_metadata()?;
+        let mut metadata = builder.build_metadata()?;
+        metadata.source_splash = self.source_splash.take();
+        *self = metadata;
         Ok(stored_as_arbitrary)
     }
 
@@ -740,6 +757,16 @@ impl MascotGenericFormatMetadata {
     #[must_use]
     pub fn splash(&self) -> Option<&str> {
         self.splash.as_deref()
+    }
+
+    /// Returns the `SPLASH` this metadata was created with, if any.
+    ///
+    /// [`Self::splash`] follows the stored peaks, so the two differ once
+    /// reading or a peak edit changed the peak list. Only [`Self::splash`] is
+    /// written to MGF output.
+    #[must_use]
+    pub fn source_splash(&self) -> Option<&str> {
+        self.source_splash.as_deref().or_else(|| self.splash())
     }
 
     /// Returns arbitrary MGF header metadata sorted by key.

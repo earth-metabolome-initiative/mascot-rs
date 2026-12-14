@@ -207,6 +207,97 @@ fn rejects_splash_that_disagrees_with_peaks() -> std::result::Result<(), String>
     Ok(())
 }
 
+const NORMALISED_PEAKS_SPLASH: &str = "splash10-0udi-0900000000-cc0ed451a7eca3bcb4a6";
+
+fn document_with_peak_lines(splash: &str, peak_lines: &str) -> String {
+    format!("BEGIN IONS\nPEPMASS=100\nSPLASH={splash}\n{peak_lines}END IONS\n")
+}
+
+#[test]
+fn validates_splash_against_the_peaks_as_written() -> Result<()> {
+    for (splash, peak_lines, stored_intensity) in [
+        (
+            "splash10-0udi-0900000000-62c3ccdcd77692406ff4",
+            "100 1\n200 0\n",
+            1.0,
+        ),
+        (
+            "splash10-0udi-0900000000-f596db7fbd5b4c872f89",
+            "100 3\n100 2\n",
+            5.0,
+        ),
+        (
+            "splash10-0udi-0900000000-7c9f2d72889062905ecb",
+            "200 0\n100 3\n100 2\n",
+            5.0,
+        ),
+    ] {
+        let record: MascotGenericFormat = document_with_peak_lines(splash, peak_lines).parse()?;
+
+        assert_eq!(
+            record.peaks().collect::<Vec<_>>(),
+            vec![(100.0, stored_intensity)],
+            "peaks stored for {peak_lines:?}"
+        );
+        assert_eq!(
+            record.metadata().splash(),
+            Some(NORMALISED_PEAKS_SPLASH),
+            "SPLASH metadata should describe the peaks stored for {peak_lines:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn rejects_splash_that_ignores_a_written_zero_intensity_peak() {
+    let document = document_with_peak_lines(NORMALISED_PEAKS_SPLASH, "100 1\n200 0\n");
+    let result: Result<MascotGenericFormat> = document.parse();
+
+    assert!(
+        matches!(
+            &result,
+            Err(MascotError::InputLine { source, .. })
+                if matches!(source.as_ref(), MascotError::SplashMismatch { .. })
+        ),
+        "expected SPLASH mismatch, got {result:?}"
+    );
+}
+
+#[test]
+fn record_read_with_dropped_peaks_can_be_written_and_read_again() -> Result<()> {
+    let document = document_with_peak_lines(
+        "splash10-0udi-0900000000-62c3ccdcd77692406ff4",
+        "100 1\n200 0\n",
+    );
+    let record: MascotGenericFormat = document.parse()?;
+    let mut output = Vec::new();
+
+    record.write_to(&mut output)?;
+
+    let reparsed: MascotGenericFormat = String::from_utf8_lossy(&output).parse()?;
+    assert_eq!(
+        reparsed.peaks().collect::<Vec<_>>(),
+        record.peaks().collect::<Vec<_>>()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn new_validates_splash_against_the_given_duplicate_peaks() -> Result<()> {
+    let mut metadata = MascotGenericFormatMetadata::new(None, 2, None, None, None)?;
+    metadata
+        .insert_arbitrary_metadata("SPLASH", "splash10-0udi-0900000000-f596db7fbd5b4c872f89")?;
+
+    let record = MascotGenericFormat::new(metadata, 100.0, vec![100.0, 100.0], vec![3.0, 2.0])?;
+
+    assert_eq!(record.peaks().collect::<Vec<_>>(), vec![(100.0, 5.0)]);
+    assert_eq!(record.metadata().splash(), Some(NORMALISED_PEAKS_SPLASH));
+
+    Ok(())
+}
+
 #[test]
 fn top_k_peaks_from_valid_splash_record_does_not_fail() -> std::result::Result<(), String> {
     let record = valid_splash_record()?;

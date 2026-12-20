@@ -1,7 +1,7 @@
 #[cfg(feature = "std")]
 use alloc::string::String;
 use alloc::{boxed::Box, string::ToString, vec::Vec};
-use core::{marker::PhantomData, ops::Index, str::FromStr};
+use core::{marker::PhantomData, num::FpCategory, ops::Index, str::FromStr};
 #[cfg(feature = "std")]
 use std::{
     fs::File,
@@ -75,7 +75,13 @@ impl<P: SpectrumFloat> MascotGenericFormat<P> {
             );
         }
 
-        Self::from_parsed_peaks(metadata, precursor_mz, peaks, peaks_are_strictly_increasing)
+        Self::from_parsed_peaks(
+            metadata,
+            precursor_mz,
+            peaks,
+            peaks_are_strictly_increasing,
+            0,
+        )
     }
 
     /// Adds a peak to a temporary buffer and tracks whether m/z remains sorted.
@@ -93,52 +99,61 @@ impl<P: SpectrumFloat> MascotGenericFormat<P> {
         peaks.push((mz, intensity));
     }
 
-    /// Builds a record from parsed peaks and lets [`GenericSpectrum`] validate them.
+    /// Builds a record from peaks in the order they were given.
+    ///
+    /// A `SPLASH` header is checked against `peaks` as given, before duplicate
+    /// m/z entries are merged and the `zero_intensity_peaks` entries of zero
+    /// intensity are dropped. With `zero_intensity_peaks` at 0, nothing is
+    /// dropped and [`GenericSpectrum`] rejects a peak of zero intensity.
     pub(crate) fn from_parsed_peaks(
         metadata: MascotGenericFormatMetadata,
         precursor_mz: P,
         mut peaks: Vec<(P, P)>,
         peaks_are_strictly_increasing: bool,
+        zero_intensity_peaks: usize,
     ) -> Result<Self> {
         if peaks.is_empty() {
             return Err(MascotError::EmptyPeakVectors);
         }
 
-        let mut spectrum =
-            GenericSpectrum::<P>::try_with_capacity(precursor_mz.to_f64(), peaks.len())?;
+        if !peaks_are_strictly_increasing {
+            peaks.sort_by(|(left_mz, _), (right_mz, _)| {
+                left_mz.to_f64().total_cmp(&right_mz.to_f64())
+            });
+        }
+
+        let mut spectrum = GenericSpectrum::<P>::try_with_capacity(
+            precursor_mz.to_f64(),
+            peaks.len() - zero_intensity_peaks,
+        )?;
+        let mut stored_peaks = peaks.iter().copied().filter(|(_, intensity)| {
+            zero_intensity_peaks == 0 || !matches!(intensity.to_f64().classify(), FpCategory::Zero)
+        });
         if peaks_are_strictly_increasing {
-            for (mz, intensity) in peaks {
+            for (mz, intensity) in stored_peaks {
                 spectrum.add_peak(mz, intensity)?;
             }
-            return Self::from_spectrum(metadata, spectrum);
-        }
-
-        peaks.sort_by(|(left_mz, _), (right_mz, _)| left_mz.to_f64().total_cmp(&right_mz.to_f64()));
-        let (mut current_mz, mut current_intensity) = peaks[0];
-
-        for (mz, intensity) in peaks.into_iter().skip(1) {
-            if current_mz.to_f64().to_bits() == mz.to_f64().to_bits() {
-                current_intensity =
-                    P::from_f64_lossy(current_intensity.to_f64() + intensity.to_f64());
-            } else {
-                spectrum.add_peak(current_mz, current_intensity)?;
-                current_mz = mz;
-                current_intensity = intensity;
+        } else if let Some((mut current_mz, mut current_intensity)) = stored_peaks.next() {
+            for (mz, intensity) in stored_peaks {
+                if current_mz.to_f64().to_bits() == mz.to_f64().to_bits() {
+                    current_intensity =
+                        P::from_f64_lossy(current_intensity.to_f64() + intensity.to_f64());
+                } else {
+                    spectrum.add_peak(current_mz, current_intensity)?;
+                    current_mz = mz;
+                    current_intensity = intensity;
+                }
             }
+            spectrum.add_peak(current_mz, current_intensity)?;
         }
-        spectrum.add_peak(current_mz, current_intensity)?;
 
-        Self::from_spectrum(metadata, spectrum)
-    }
-
-    fn from_spectrum(
-        metadata: MascotGenericFormatMetadata,
-        spectrum: GenericSpectrum<P>,
-    ) -> Result<Self> {
         Self::validate_spectrum_metadata_shape(&metadata, &spectrum)?;
+        Self::validate_splash_metadata(&metadata, precursor_mz, &peaks)?;
 
-        let record = Self { metadata, spectrum };
-        record.validate_splash_metadata()?;
+        let mut record = Self { metadata, spectrum };
+        if record.spectrum.len() != peaks.len() {
+            record.refresh_derived_metadata_after_peak_edit()?;
+        }
         Ok(record)
     }
 
@@ -150,7 +165,6 @@ impl<P: SpectrumFloat> MascotGenericFormat<P> {
 
         let mut record = Self { metadata, spectrum };
         record.refresh_derived_metadata_after_peak_edit()?;
-        record.validate_splash_metadata()?;
         Ok(record)
     }
 
@@ -176,9 +190,19 @@ impl<P: SpectrumFloat> MascotGenericFormat<P> {
         Ok(())
     }
 
-    fn validate_splash_metadata(&self) -> Result<()> {
-        if let Some(observed) = self.metadata.splash() {
-            let expected = SpectrumSplash::splash(self)?;
+    /// Checks a `SPLASH` header against the m/z-sorted peaks of the ion block,
+    /// zero-intensity peaks and duplicate m/z entries included.
+    fn validate_splash_metadata(
+        metadata: &MascotGenericFormatMetadata,
+        precursor_mz: P,
+        written_peaks: &[(P, P)],
+    ) -> Result<()> {
+        if let Some(observed) = metadata.splash() {
+            let expected = WrittenPeaks {
+                precursor_mz,
+                peaks: written_peaks,
+            }
+            .splash()?;
             if observed != expected {
                 return Err(MascotError::SplashMismatch {
                     observed: observed.to_string(),
@@ -250,6 +274,80 @@ impl<P: SpectrumFloat> MascotGenericFormat<P> {
     #[cfg(feature = "std")]
     fn map_output_io(result: std::io::Result<()>) -> Result<()> {
         result.map_err(|source| MascotError::OutputIo { source })
+    }
+}
+
+/// The m/z-sorted peaks of an ion block before zero-intensity peaks are dropped
+/// and duplicate m/z entries are merged, which is the peak list a `SPLASH`
+/// header covers.
+struct WrittenPeaks<'peaks, P> {
+    precursor_mz: P,
+    peaks: &'peaks [(P, P)],
+}
+
+impl<P: SpectrumFloat> WrittenPeaks<'_, P> {
+    const fn mz_of(peak: &(P, P)) -> P {
+        peak.0
+    }
+
+    const fn intensity_of(peak: &(P, P)) -> P {
+        peak.1
+    }
+}
+
+impl<P: SpectrumFloat> Spectrum for WrittenPeaks<'_, P> {
+    type Precision = P;
+    type SortedIntensitiesIter<'a>
+        = core::iter::Map<core::slice::Iter<'a, (P, P)>, fn(&(P, P)) -> P>
+    where
+        Self: 'a;
+    type SortedMzIter<'a>
+        = core::iter::Map<core::slice::Iter<'a, (P, P)>, fn(&(P, P)) -> P>
+    where
+        Self: 'a;
+    type SortedPeaksIter<'a>
+        = core::iter::Copied<core::slice::Iter<'a, (P, P)>>
+    where
+        Self: 'a;
+
+    fn len(&self) -> usize {
+        self.peaks.len()
+    }
+
+    fn intensities(&self) -> Self::SortedIntensitiesIter<'_> {
+        self.peaks
+            .iter()
+            .map(Self::intensity_of as fn(&(P, P)) -> P)
+    }
+
+    fn intensity_nth(&self, n: usize) -> Self::Precision {
+        self.peaks[n].1
+    }
+
+    fn mz(&self) -> Self::SortedMzIter<'_> {
+        self.mz_from(0)
+    }
+
+    fn mz_from(&self, index: usize) -> Self::SortedMzIter<'_> {
+        self.peaks[index..]
+            .iter()
+            .map(Self::mz_of as fn(&(P, P)) -> P)
+    }
+
+    fn mz_nth(&self, n: usize) -> Self::Precision {
+        self.peaks[n].0
+    }
+
+    fn peaks(&self) -> Self::SortedPeaksIter<'_> {
+        self.peaks.iter().copied()
+    }
+
+    fn peak_nth(&self, n: usize) -> (Self::Precision, Self::Precision) {
+        self.peaks[n]
+    }
+
+    fn precursor_mz(&self) -> Self::Precision {
+        self.precursor_mz
     }
 }
 
@@ -1364,6 +1462,28 @@ mod tests {
             "END IONS\n",
         )
         .parse()
+    }
+
+    #[test]
+    fn written_peaks_expose_zero_intensity_and_duplicate_entries() {
+        let peaks = [(100.0_f64, 3.0), (100.0, 2.0), (200.0, 0.0)];
+        let written = WrittenPeaks {
+            precursor_mz: 250.0,
+            peaks: &peaks,
+        };
+
+        assert_eq!(written.len(), 3);
+        assert_eq!(written.mz().collect::<Vec<_>>(), vec![100.0, 100.0, 200.0]);
+        assert_eq!(written.mz_from(2).collect::<Vec<_>>(), vec![200.0]);
+        assert_eq!(
+            written.intensities().collect::<Vec<_>>(),
+            vec![3.0, 2.0, 0.0]
+        );
+        assert_eq!(written.peaks().collect::<Vec<_>>(), peaks.to_vec());
+        assert_eq!([written.peak_nth(1)], [(100.0, 2.0)]);
+        assert_eq!(written.mz_nth(2).to_bits(), 200.0_f64.to_bits());
+        assert_eq!(written.intensity_nth(2).to_bits(), 0.0_f64.to_bits());
+        assert_eq!(written.precursor_mz().to_bits(), 250.0_f64.to_bits());
     }
 
     #[test]

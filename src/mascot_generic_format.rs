@@ -217,7 +217,7 @@ impl<P: SpectrumFloat> MascotGenericFormat<P> {
     fn refresh_derived_metadata_after_peak_edit(&mut self) -> Result<()> {
         if self.metadata.splash().is_some() {
             let splash = SpectrumSplash::splash(self)?;
-            self.metadata = self.metadata.clone().with_splash(Some(splash));
+            self.metadata.recompute_splash(splash);
         }
 
         Ok(())

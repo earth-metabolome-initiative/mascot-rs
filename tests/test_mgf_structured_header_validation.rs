@@ -298,6 +298,55 @@ fn new_validates_splash_against_the_given_duplicate_peaks() -> Result<()> {
     Ok(())
 }
 
+const WRITTEN_ZERO_PEAK_SPLASH: &str = "splash10-0udi-0900000000-62c3ccdcd77692406ff4";
+
+#[test]
+fn source_splash_keeps_the_header_of_a_record_read_with_dropped_peaks() -> Result<()> {
+    let mut record: MascotGenericFormat =
+        document_with_peak_lines(WRITTEN_ZERO_PEAK_SPLASH, "100 1\n200 0\n").parse()?;
+
+    assert_eq!(
+        record.metadata().source_splash(),
+        Some(WRITTEN_ZERO_PEAK_SPLASH)
+    );
+    assert_eq!(record.metadata().splash(), Some(NORMALISED_PEAKS_SPLASH));
+
+    record
+        .metadata_mut()
+        .insert_arbitrary_metadata("NAME", "Ethanol")?;
+    assert_eq!(
+        record.metadata().source_splash(),
+        Some(WRITTEN_ZERO_PEAK_SPLASH),
+        "inserting unrelated metadata should keep the source SPLASH"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn source_splash_survives_successive_peak_edits() -> Result<()> {
+    let mut record: MascotGenericFormat = valid_document_with(VALID_SPLASH, "C2H6O").parse()?;
+    assert_eq!(record.metadata().source_splash(), Some(VALID_SPLASH));
+
+    record.add_peak(300.0, 30.0)?;
+    record.add_peak(400.0, 40.0)?;
+
+    assert_eq!(record.metadata().source_splash(), Some(VALID_SPLASH));
+    assert_ne!(record.metadata().splash(), Some(VALID_SPLASH));
+
+    Ok(())
+}
+
+#[test]
+fn source_splash_is_absent_without_a_splash_header() -> Result<()> {
+    let mut record: MascotGenericFormat = valid_document_without_splash().parse()?;
+    record.add_peak(300.0, 30.0)?;
+
+    assert_eq!(record.metadata().source_splash(), None);
+
+    Ok(())
+}
+
 #[test]
 fn top_k_peaks_from_valid_splash_record_does_not_fail() -> std::result::Result<(), String> {
     let record = valid_splash_record()?;

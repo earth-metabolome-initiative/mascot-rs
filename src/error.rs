@@ -10,6 +10,8 @@ pub type Result<T> = core::result::Result<T, MascotError>;
 
 /// Errors returned while parsing and validating MGF documents.
 #[derive(Debug, Error)]
+#[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MascotError {
     /// A source or target file could not be accessed.
     #[cfg(feature = "std")]
